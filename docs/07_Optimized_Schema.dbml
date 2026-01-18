@@ -1,0 +1,667 @@
+// ============================================================
+// 🌳 ROOTS DB — Схема для Cytoscape.js + Dagre (v2)
+// Импортировать на: https://dbdiagram.io/d
+// ============================================================
+// 
+// 📋 ЗАМЕТКИ ДЛЯ ДИЗАЙНЕРА:
+// 
+// Dagre — это алгоритм, который автоматически располагает узлы 
+// сверху вниз (или слева направо) как в org-chart.
+// 
+// КЛЮЧЕВАЯ КОНЦЕПЦИЯ: "Union Node" (Узел Союза)
+// ═══════════════════════════════════════════════
+// 
+// Чтобы дерево выглядело красиво, между парой (муж + жена) 
+// создаётся невидимый узел-коннектор. Дети "растут" от него:
+// 
+//       👨 Иван ════════ 👩 Мария     ← Родители соединены линией
+//              ║                        (союз — невидимый узел)
+//         ┌────╨────┐
+//         ▼         ▼
+//       👦 Петя   👧 Аня               ← Дети идут от союза вниз
+//
+// Без union-узла линии бы шли отдельно от каждого родителя,
+// и получилась бы "паутина", а не красивое дерево.
+//
+// ============================================================
+
+Project RootsDB {
+  database_type: 'PostgreSQL'
+  Note: 'Rails 8 — Генеалогическое древо (MVP v2)'
+}
+
+// ============================================================
+// 🔐 АУТЕНТИФИКАЦИЯ
+// ============================================================
+
+Table users {
+  id bigint [pk, increment]
+  email_address varchar(255) [unique, not null, note: 'Email для входа']
+  password_digest varchar(255) [note: 'Bcrypt хеш. NULL если вход только через OAuth']
+  
+  display_name varchar(100) [note: 'Имя в интерфейсе']
+  avatar_url varchar(500) [note: 'URL аватара (из OAuth или загруженный)']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    email_address [unique]
+  }
+  
+  Note: '''
+  🎨 UI: Регистрация через Email+пароль ИЛИ OAuth (Telegram/Google).
+  
+  Если пользователь регистрируется через OAuth:
+  • password_digest = NULL
+  • email берётся из OAuth провайдера
+  • display_name и avatar_url заполняются автоматически
+  
+  Пользователь может позже добавить пароль в настройках,
+  чтобы иметь оба способа входа.
+  '''
+}
+
+Table sessions {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id, not null]
+  ip_address varchar(45)
+  user_agent text
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    user_id
+  }
+  
+  Note: '''
+  🎨 UI: Страница "Активные сессии" в настройках.
+  Показывать: браузер, IP, дата входа, кнопка "Завершить".
+  '''
+}
+
+// ============================================================
+// 🔗 OAUTH — Вход через Telegram / Google
+// ============================================================
+
+Table oauth_identities {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id, not null]
+  
+  provider varchar(50) [not null, note: 'telegram / google / apple / github']
+  uid varchar(255) [not null, note: 'ID пользователя у провайдера']
+  
+  // Данные от провайдера (для обновления профиля)
+  email varchar(255) [note: 'Email от провайдера']
+  name varchar(255) [note: 'Имя от провайдера']
+  avatar_url varchar(500) [note: 'URL аватара от провайдера']
+  
+  // Токены (если нужен доступ к API провайдера)
+  access_token text [note: 'OAuth access token (зашифрованный)']
+  refresh_token text [note: 'OAuth refresh token (зашифрованный)']
+  token_expires_at datetime [note: 'Когда истекает access_token']
+  
+  // Сырые данные
+  raw_info jsonb [note: 'Полный ответ от провайдера (для отладки)']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    user_id
+    (provider, uid) [unique, note: 'Один аккаунт провайдера = один identity']
+  }
+  
+  Note: '''
+  🎨 UI: Страница "Привязанные аккаунты" в настройках.
+  
+  ╭──────────────────────────────────────╮
+  │  Способы входа                       │
+  ├──────────────────────────────────────┤
+  │  ✉️  Email: ivan@mail.ru      [✓]   │
+  │  📱 Telegram: @ivan_petrov   [✓]   │
+  │  🔍 Google: не привязан      [+]   │
+  ╰──────────────────────────────────────╯
+  
+  Кнопки:
+  • [+] Привязать — открывает OAuth flow
+  • [✓] Привязано — можно отвязать (если есть другой способ входа)
+  
+  TELEGRAM ОСОБЕННОСТИ:
+  • Используем Telegram Login Widget
+  • uid = telegram_id пользователя
+  • Можно получить: first_name, last_name, username, photo_url
+  
+  GOOGLE ОСОБЕННОСТИ:
+  • Используем Google OAuth 2.0
+  • uid = Google ID
+  • Можно получить: email, name, picture
+  
+  БЕЗОПАСНОСТЬ:
+  • access_token и refresh_token шифруем в БД
+  • Используем attr_encrypted в Rails модели
+  '''
+}
+
+// ============================================================
+// 💰 ТАРИФНЫЕ ПЛАНЫ (SaaS)
+// ============================================================
+
+Table plans {
+  id bigint [pk, increment]
+  
+  // Идентификация
+  slug varchar(50) [unique, not null, note: 'free / pro / family']
+  name varchar(100) [not null, note: 'Название для UI: "Бесплатный", "Pro", "Семейный"']
+  description text [note: 'Описание плана']
+  
+  // Цена
+  price_monthly_cents integer [default: 0, note: 'Цена в копейках/центах за месяц']
+  price_yearly_cents integer [default: 0, note: 'Цена за год (со скидкой)']
+  currency varchar(3) [default: 'RUB', note: 'RUB / USD / EUR']
+  
+  // Лимиты
+  max_trees integer [note: 'Макс. кол-во деревьев. NULL = безлимит']
+  max_people_per_tree integer [note: 'Макс. людей в одном дереве. NULL = безлимит']
+  max_storage_mb integer [note: 'Макс. объём фото в МБ. NULL = безлимит']
+  
+  // Фичи (JSON или отдельные булевы)
+  features jsonb [default: '{}', note: 'JSON с флагами фич']
+  
+  // Видимость
+  is_active boolean [default: true, note: 'Показывать на странице тарифов']
+  position integer [default: 0, note: 'Порядок сортировки']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    slug [unique]
+    is_active
+  }
+  
+  Note: '''
+  🎨 UI: Страница /pricing с карточками тарифов.
+  
+  РЕКОМЕНДУЕМЫЕ ПЛАНЫ:
+  ════════════════════
+  
+  ╭─────────────────╮  ╭─────────────────╮  ╭─────────────────╮
+  │    БЕСПЛАТНЫЙ   │  │      PRO        │  │    СЕМЕЙНЫЙ     │
+  │                 │  │   ⭐ Популярный │  │                 │
+  │   0 ₽/мес       │  │   299 ₽/мес     │  │   499 ₽/мес     │
+  │                 │  │                 │  │                 │
+  │ • 1 дерево      │  │ • 5 деревьев    │  │ • ∞ деревьев    │
+  │ • 50 человек    │  │ • 500 человек   │  │ • ∞ человек     │
+  │ • 100 МБ фото   │  │ • 5 ГБ фото     │  │ • 50 ГБ фото    │
+  │                 │  │ • Экспорт PDF   │  │ • Совместный    │
+  │                 │  │ • GEDCOM        │  │   доступ        │
+  │                 │  │                 │  │ • Всё из Pro    │
+  │   [Текущий]     │  │   [Выбрать]     │  │   [Выбрать]     │
+  ╰─────────────────╯  ╰─────────────────╯  ╰─────────────────╯
+  
+  ПОЛЕ features (пример JSON):
+  {
+    "export_pdf": true,
+    "export_gedcom": true,
+    "collaboration": true,
+    "priority_support": true,
+    "custom_themes": true
+  }
+  '''
+}
+
+Table subscriptions {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id, not null]
+  plan_id bigint [ref: > plans.id, not null]
+  
+  // Статус
+  status varchar(20) [default: 'active', note: 'active / canceled / past_due / trialing']
+  
+  // Период
+  billing_period varchar(10) [default: 'monthly', note: 'monthly / yearly']
+  current_period_start datetime [not null, note: 'Начало текущего периода оплаты']
+  current_period_end datetime [not null, note: 'Конец периода (когда нужна следующая оплата)']
+  
+  // Trial
+  trial_ends_at datetime [note: 'Конец пробного периода. NULL = нет триала']
+  
+  // Отмена
+  canceled_at datetime [note: 'Когда пользователь отменил подписку']
+  cancel_at_period_end boolean [default: false, note: 'Отменить в конце периода (не сразу)']
+  
+  // Платёжная система
+  payment_provider varchar(20) [note: 'stripe / yookassa / tinkoff / cloudpayments']
+  external_id varchar(255) [note: 'ID подписки в платёжной системе']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    user_id
+    plan_id
+    status
+    current_period_end
+  }
+  
+  Note: '''
+  🎨 UI: Страница "Подписка" в настройках профиля.
+  
+  ╭──────────────────────────────────────────╮
+  │  Ваша подписка                           │
+  ├──────────────────────────────────────────┤
+  │  План: Pro                               │
+  │  Статус: ✅ Активна                      │
+  │  Следующее списание: 15 февраля 2026     │
+  │  Сумма: 299 ₽                            │
+  │                                          │
+  │  [Изменить план]  [Отменить подписку]    │
+  ╰──────────────────────────────────────────╯
+  
+  СТАТУСЫ:
+  • active — оплачено, всё работает
+  • trialing — пробный период
+  • past_due — просрочена оплата (grace period)
+  • canceled — отменена
+  
+  ЛОГИКА ОТМЕНЫ:
+  • cancel_at_period_end = true → доступ до конца оплаченного периода
+  • cancel_at_period_end = false → доступ сразу прекращается
+  
+  ПЛАТЁЖНЫЕ СИСТЕМЫ РФ:
+  • YooKassa (бывш. Яндекс.Касса)
+  • Тинькофф Оплата
+  • CloudPayments
+  
+  ДЛЯ МИРА:
+  • Stripe
+  '''
+}
+
+// ============================================================
+// 🌳 ДЕРЕВО
+// ============================================================
+
+Table trees {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id, not null]
+  
+  name varchar(255) [default: 'Моя семья', not null, note: 'Название дерева']
+  description text [note: 'Описание (опционально)']
+  
+  // ═══ КОРЕНЬ ДЕРЕВА (Для Dagre!) ═══
+  root_person_id bigint [note: 'FK → people.id. Точка входа для визуализации. Устанавливается после создания первого человека.']
+  
+  // Публичный доступ
+  slug varchar(100) [unique, note: 'URL: /tree/ivanov-family']
+  is_public boolean [default: false, note: 'Видно всем или только владельцу']
+  
+  // Soft delete
+  deleted_at datetime [note: 'NULL = активно. Дата = в корзине']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    user_id
+    slug [unique]
+    deleted_at
+  }
+  
+  Note: '''
+  🎨 UI: Пользователь может иметь несколько деревьев.
+  Главный экран — список карточек деревьев с превью.
+  
+  root_person_id — от кого начинаем рендер.
+  При открытии дерева Cytoscape центрируется на этом человеке.
+  
+  Карточка дерева показывает:
+  • Название
+  • Кол-во людей (считать из people)
+  • Дата последнего изменения
+  • Иконка 🔒 или 🌐 (приватное/публичное)
+  
+  🗑️ КОРЗИНА: deleted_at != NULL → дерево в корзине.
+  Показывать отдельный раздел "Удалённые" с возможностью восстановить.
+  '''
+}
+
+// Circular reference: trees.root_person_id → people.id
+// Добавить в Rails миграцию отдельно:
+// add_foreign_key :trees, :people, column: :root_person_id
+
+// ============================================================
+// 👤 ЛЮДИ — Центральная сущность
+// ============================================================
+
+Table people {
+  id bigint [pk, increment]
+  tree_id bigint [ref: > trees.id, not null]
+  
+  // ═══ СВЯЗЬ С РОДИТЕЛЯМИ (Ключевое для Dagre!) ═══
+  birth_union_id bigint [ref: > unions.id, note: 'Союз родителей. NULL = корень дерева или неизвестные родители']
+  
+  // Альтернатива: один известный родитель без союза
+  single_parent_id bigint [ref: > people.id, note: 'Используется когда известен только один родитель (мать-одиночка, неизвестный отец)']
+  
+  // Тип связи с родителями
+  parent_relationship varchar(20) [default: 'biological', note: 'biological / adopted / step / foster / guardian']
+  
+  // ═══ БАЗОВАЯ ИНФОРМАЦИЯ ═══
+  first_name varchar(100) [note: 'Имя']
+  middle_name varchar(100) [note: 'Отчество']
+  last_name varchar(100) [note: 'Фамилия']
+  maiden_name varchar(100) [note: 'Девичья фамилия (если менялась)']
+  
+  gender varchar(10) [note: 'male / female / other']
+  
+  // ═══ ДАТЫ ЖИЗНИ ═══
+  birth_date date [note: 'Дата рождения']
+  birth_date_approx boolean [default: false, note: 'true = дата приблизительная ("около 1920")']
+  birth_place varchar(255) [note: 'Место рождения']
+  
+  death_date date [note: 'Дата смерти (NULL = жив)']
+  death_date_approx boolean [default: false, note: 'true = дата приблизительная']
+  death_place varchar(255) [note: 'Место смерти']
+  
+  is_living boolean [default: true, note: 'Жив ли человек']
+  
+  // ═══ КОНТЕНТ ═══
+  bio text [note: 'Биография / история жизни']
+  notes text [note: 'Заметки исследователя (приватные)']
+  
+  // ═══ ВИЗУАЛИЗАЦИЯ (Cytoscape.js) ═══
+  avatar_color varchar(7) [default: '#6366f1', note: 'Цвет аватара если нет фото. HEX: #RRGGBB']
+  
+  // Soft delete
+  deleted_at datetime [note: 'NULL = активен. Дата = удалён']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    tree_id
+    birth_union_id
+    single_parent_id
+    deleted_at
+    (tree_id, last_name)
+    (tree_id, first_name)
+  }
+  
+  Note: '''
+  🎨 UI: Это основная "карточка человека" — узел в дереве.
+  
+  ╭─────────────────────────╮
+  │      📷 Фото            │  ← Круглый аватар или цвет avatar_color
+  │                         │
+  │     Иван Петров         │  ← first_name + last_name
+  │    ~1965 — 2020         │  ← Тильда если birth_date_approx = true
+  │         ✝️              │  ← Иконка если is_living = false
+  ╰─────────────────────────╯
+  
+  ТИПЫ СВЯЗЕЙ (parent_relationship):
+  • biological — биологический ребёнок
+  • adopted — усыновлённый
+  • step — пасынок/падчерица
+  • foster — приёмный
+  • guardian — под опекой
+  
+  🎨 UI: В боковой панели показывать тип связи бейджем.
+  
+  ЛОГИКА РОДИТЕЛЕЙ:
+  • Если birth_union_id заполнен → оба родителя известны (через union)
+  • Если single_parent_id заполнен → только один родитель известен
+  • Если оба NULL → корневой человек (начало дерева)
+  
+  ПО КЛИКУ открывается боковая панель (Turbo Frame)
+  с полной информацией: bio, notes, фото, события.
+  
+  ЦВЕТА УЗЛОВ (рекомендация):
+  • Мужчины: синие оттенки (#3b82f6)
+  • Женщины: розовые/фиолетовые (#ec4899)
+  • Умершие: более бледные + иконка ✝️
+  
+  🗑️ УДАЛЕНИЕ: НЕ удаляем из БД, ставим deleted_at.
+  Можно восстановить из корзины.
+  '''
+}
+
+// ============================================================
+// 💑 СОЮЗЫ — Ключ к красивому дереву!
+// ============================================================
+
+Table unions {
+  id bigint [pk, increment]
+  tree_id bigint [ref: > trees.id, not null]
+  
+  // Партнёры
+  partner1_id bigint [ref: > people.id, not null, note: 'Первый партнёр']
+  partner2_id bigint [ref: > people.id, note: 'Второй партнёр. NULL = неизвестный партнёр']
+  
+  // Тип союза
+  union_type varchar(20) [default: 'marriage', note: 'marriage / partnership / unknown']
+  
+  // Даты
+  start_date date [note: 'Дата свадьбы/начала отношений']
+  start_date_approx boolean [default: false, note: 'true = дата приблизительная']
+  end_date date [note: 'Дата развода (NULL = вместе)']
+  
+  // Soft delete
+  deleted_at datetime [note: 'NULL = активен']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    tree_id
+    partner1_id
+    partner2_id
+    deleted_at
+  }
+  
+  Note: '''
+  🎨 UI ВАЖНО: Union — это НЕВИДИМЫЙ узел в Cytoscape!
+  
+  Отображение союза на канвасе:
+  ═══════════════════════════════════════
+  
+  Вариант A: Линия между супругами (рекомендуется)
+  ──────────────────────────────────────
+  
+       👨 ══════════════ 👩      ← Толстая горизонтальная линия
+              ║                    соединяет партнёров
+              ║
+        ┌─────┴─────┐
+        👶          👶            ← Дети идут вниз от середины
+  
+  
+  Вариант B: Маленький узел-коннектор
+  ──────────────────────────────────────
+  
+       👨 ─────[♥]───── 👩      ← Маленький кружок между ними
+               │                  (можно показать год свадьбы)
+         ┌─────┼─────┐
+         👶    👶    👶
+  
+  
+  ЛОГИКА ДЛЯ DAGRE:
+  • partner1 и partner2 на ОДНОМ уровне (rank)
+  • Дети на уровень НИЖЕ
+  • Union-node невидимый, но через него проходят рёбра
+  
+  
+  ОДИН ИЗВЕСТНЫЙ РОДИТЕЛЬ (partner2 = NULL):
+  ════════════════════════════════════════
+  
+       👩 Мария ─────[?]         ← Вместо второго партнёра
+               │                   показываем "?" или ничего
+               👶
+  
+  Альтернатива: использовать people.single_parent_id
+  
+  
+  НЕСКОЛЬКО БРАКОВ (пример):
+  ════════════════════════════
+  
+       👩 Анна                    👩 Мария
+           ╲                         ╱
+            ══════ 👨 Иван ══════      ← Иван был женат дважды
+                ║          ║
+               👦          👧           ← Дети от разных браков
+           (от Анны)   (от Марии)
+               
+  Линии разного цвета или стиля помогут различать союзы.
+  '''
+}
+
+// ============================================================
+// 📸 МЕДИА — Простая версия через Active Storage
+// ============================================================
+// 
+// 🎨 UI: Используем Rails Active Storage, поэтому отдельная 
+// таблица НЕ НУЖНА для MVP. Active Storage создаёт свои таблицы:
+// • active_storage_blobs
+// • active_storage_attachments
+// 
+// В модели Person добавляем:
+//   has_one_attached :avatar
+//   has_many_attached :photos
+//
+// ИНТЕРФЕЙС ФОТО:
+// ═══════════════
+// • Главное фото (avatar) — показывается в узле дерева
+// • Галерея (photos) — в боковой панели человека
+// • Drag & drop загрузка
+// • Кроппер для аватара (квадрат)
+// 
+// ============================================================
+
+
+// ============================================================
+// 🎛️ НАСТРОЙКИ ВИДА (Опционально для MVP)
+// ============================================================
+
+Table tree_view_states {
+  id bigint [pk, increment]
+  tree_id bigint [ref: > trees.id, not null]
+  user_id bigint [ref: > users.id, not null]
+  
+  // Состояние Cytoscape
+  zoom float [default: 1.0, note: 'Уровень масштаба']
+  pan_x float [default: 0, note: 'Смещение по X']
+  pan_y float [default: 0, note: 'Смещение по Y']
+  
+  // Свёрнутые ветки (массив ID людей)
+  collapsed_ids text [note: 'JSON: [1, 5, 12] — ID свёрнутых узлов']
+  
+  created_at datetime [not null]
+  updated_at datetime [not null]
+  
+  indexes {
+    (tree_id, user_id) [unique]
+  }
+  
+  Note: '''
+  🎨 UI: Сохраняем состояние канваса между сессиями.
+  
+  Когда пользователь:
+  • Приближает/отдаляет → сохраняем zoom
+  • Перетаскивает канвас → сохраняем pan_x, pan_y
+  • Сворачивает ветку → добавляем ID в collapsed_ids
+  
+  При открытии дерева — восстанавливаем состояние.
+  
+  💡 МОЖНО ОТЛОЖИТЬ: Для MVP можно не сохранять,
+  просто центрировать дерево при каждом открытии.
+  '''
+}
+
+// ============================================================
+// 📊 CYTOSCAPE.JS — СТРУКТУРА ДАННЫХ ДЛЯ ФРОНТЕНДА
+// ============================================================
+// 
+// Backend отдаёт JSON такой структуры:
+// 
+// {
+//   "nodes": [
+//     // Люди
+//     { 
+//       "data": { 
+//         "id": "p1", 
+//         "type": "person",
+//         "label": "Иван Петров",
+//         "gender": "male",
+//         "birth_year": 1965,
+//         "birth_approx": true,      // показывать "~1965"
+//         "death_year": 2020,
+//         "is_living": false,
+//         "parent_relationship": "biological",
+//         "avatar_url": "/photos/ivan.jpg",
+//         "avatar_color": "#3b82f6"
+//       }
+//     },
+//     // Союзы (невидимые узлы)
+//     { 
+//       "data": { 
+//         "id": "u1", 
+//         "type": "union",
+//         "union_type": "marriage",
+//         "year": 1990
+//       }
+//     }
+//   ],
+//   "edges": [
+//     // Партнёр → Союз
+//     { "data": { "source": "p1", "target": "u1", "type": "partner" } },
+//     { "data": { "source": "p2", "target": "u1", "type": "partner" } },
+//     // Союз → Ребёнок
+//     { "data": { "source": "u1", "target": "p3", "type": "child" } }
+//   ]
+// }
+// 
+// 🎨 СТИЛИ РЁБЕР:
+// • partner: толстая линия, без стрелки
+// • child: тонкая линия вниз, со стрелкой к ребёнку
+// 
+// ============================================================
+
+
+// ============================================================
+// 📐 DAGRE LAYOUT — ОПЦИИ
+// ============================================================
+// 
+// const layout = cy.layout({
+//   name: 'dagre',
+//   rankDir: 'TB',           // Top to Bottom
+//   nodeSep: 80,             // Расстояние между узлами по горизонтали
+//   rankSep: 120,            // Расстояние между поколениями
+//   align: 'UL',             // Выравнивание
+// });
+// 
+// 🎨 УПРАВЛЕНИЕ:
+// • Кнопки +/- для zoom
+// • Кнопка "Центрировать" — fit()
+// • Кнопка "Развернуть всё" / "Свернуть всё"
+// • Выбор направления: ↓ TB / ↑ BT / → LR / ← RL
+// 
+// ============================================================
+
+
+// ============================================================
+// 🔄 ПОРЯДОК СОЗДАНИЯ ЗАПИСЕЙ (для разработчиков)
+// ============================================================
+// 
+// Из-за циклических связей, порядок INSERT важен:
+// 
+// 1. Создать Tree (без root_person_id)
+// 2. Создать первого Person (без birth_union_id) → это корень
+// 3. Обновить Tree.root_person_id
+// 4. Создать остальных People (без birth_union_id пока)
+// 5. Создать Unions между партнёрами
+// 6. Обновить birth_union_id у детей
+// 
+// Или использовать транзакцию с deferred constraints.
+// 
+// ============================================================
